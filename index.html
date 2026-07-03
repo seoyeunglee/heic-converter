@@ -1,0 +1,503 @@
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HEIC · Live Photo 변환기</title>
+
+<!-- 외부 라이브러리 (최초 로드 시 CDN에서 받아옴) -->
+<script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<!-- ffmpeg.wasm(UMD) — 스크립트 자체는 작고, 무거운 코어(wasm)는 MP4 변환을 누를 때만 지연 로딩 -->
+<script src="https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/umd/util.js"></script>
+
+<style>
+  :root {
+    --bg: #f5f5f7; --card: #fff; --text: #1d1d1f; --muted: #6e6e73;
+    --line: #e3e3e6; --accent: #0071e3; --accent-press: #0060c0;
+    --ok: #1f9d55; --err: #d93025;
+    --live: #a24bf0; --video: #0aa3a3;
+    --radius: 16px; --shadow: 0 1px 3px rgba(0,0,0,.06), 0 8px 24px rgba(0,0,0,.05);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+                 "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 40px 20px 80px; }
+  header { text-align: center; margin-bottom: 24px; }
+  header h1 { font-size: 28px; font-weight: 700; letter-spacing: -.02em; margin: 0 0 6px; }
+  header p { color: var(--muted); margin: 0; font-size: 15px; }
+
+  .card { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 24px; margin-bottom: 20px; }
+
+  /* 안내 배너 */
+  .hint { background: #f0f7ff; border: 1px solid #d3e6ff; border-radius: 12px; padding: 12px 14px; font-size: 13px; color: #244; margin-bottom: 20px; }
+  .hint b { color: var(--accent); }
+
+  /* 드롭존 */
+  #drop { border: 2px dashed var(--line); border-radius: var(--radius); padding: 40px 20px; text-align: center; cursor: pointer; transition: border-color .15s, background .15s; }
+  #drop:hover { border-color: #c7c7cc; background: #fafafa; }
+  #drop.drag { border-color: var(--accent); background: #f0f7ff; }
+  #drop .icon { font-size: 40px; line-height: 1; }
+  #drop .big { font-size: 17px; font-weight: 600; margin: 12px 0 4px; }
+  #drop .sub { color: var(--muted); font-size: 13px; }
+
+  /* 옵션 */
+  .options { display: flex; flex-wrap: wrap; gap: 20px 28px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  select { font: inherit; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: #fff; min-width: 170px; cursor: pointer; }
+  .quality { min-width: 220px; }
+  .quality .row { display: flex; align-items: center; gap: 10px; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  .quality .val { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 42px; text-align: right; }
+
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+  button { font: inherit; font-weight: 600; border: none; border-radius: 10px; padding: 11px 18px; cursor: pointer; transition: background .15s, opacity .15s; }
+  .primary { background: var(--accent); color: #fff; }
+  .primary:hover { background: var(--accent-press); }
+  .ghost { background: #efeff1; color: var(--text); }
+  .ghost:hover { background: #e6e6e9; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-sm { padding: 7px 12px; font-size: 13px; border-radius: 8px; }
+
+  #progressWrap { display: none; margin-top: 16px; }
+  #progressWrap.show { display: block; }
+  .bar { height: 6px; background: #e9e9ec; border-radius: 999px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  #progressText { font-size: 13px; color: var(--muted); margin-top: 8px; }
+
+  .counts { display: flex; gap: 16px; font-size: 13px; color: var(--muted); margin-bottom: 14px; flex-wrap: wrap; }
+  .counts b { color: var(--text); }
+
+  /* 그룹 카드 목록 */
+  #list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+  .group { border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+  .group .top { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .badge { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; color: #fff; letter-spacing: .02em; }
+  .badge.live { background: var(--live); }
+  .badge.image { background: var(--accent); }
+  .badge.video { background: var(--video); }
+  .group .base { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .body { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .col { display: flex; gap: 12px; align-items: center; }
+  .thumb { width: 60px; height: 60px; border-radius: 10px; object-fit: cover; background: #f0f0f2; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-size: 22px; color: #b0b0b5; }
+  video.preview { width: 108px; height: 60px; border-radius: 10px; object-fit: cover; background: #000; flex-shrink: 0; }
+  .subcol { min-width: 0; }
+  .subcol .t { font-size: 13px; font-weight: 600; }
+  .subcol .s { font-size: 12px; color: var(--muted); }
+  .subcol .st { font-size: 12px; font-weight: 600; margin-top: 2px; }
+  .st.done { color: var(--ok); } .st.error { color: var(--err); } .st.pending { color: var(--muted); }
+  .rowbtns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  a.dl { font-size: 13px; font-weight: 600; color: var(--accent); text-decoration: none; }
+  a.dl:hover { text-decoration: underline; }
+  .divider { width: 1px; align-self: stretch; background: var(--line); }
+  .spinner { width: 15px; height: 15px; border: 2px solid #d0d0d5; border-top-color: var(--accent); border-radius: 50%; animation: spin .7s linear infinite; display: inline-block; vertical-align: middle; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .empty { text-align: center; color: var(--muted); font-size: 14px; padding: 8px 0; }
+  footer { text-align: center; color: #a1a1a6; font-size: 12px; margin-top: 32px; }
+  footer .note { margin-top: 4px; }
+  .hidden { display: none !important; }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>HEIC · Live Photo 변환기</h1>
+    <p>사진은 JPG·PNG·WEBP로, 라이브 포토 영상은 미리보고 MOV/MP4로 — 브라우저 안에서, 업로드 없이</p>
+  </header>
+
+  <div class="hint">
+    💡 <b>라이브 포토</b>는 원래 <b>사진(.HEIC)</b>과 <b>영상(.MOV)</b> 두 파일로 되어 있습니다.
+    둘 다 함께 넣으면 같은 이름끼리 <b>한 쌍</b>으로 묶어 보여드립니다. (영상은 별도 MOV 파일에 들어 있어요)
+  </div>
+
+  <div class="card">
+    <div id="drop">
+      <div class="icon">🖼️🎞️</div>
+      <div class="big">HEIC · MOV 파일을 끌어다 놓으세요</div>
+      <div class="sub">또는 클릭해서 선택 · 사진과 영상을 함께 넣어도 됩니다</div>
+    </div>
+    <input id="fileInput" type="file" multiple class="hidden"
+      accept=".heic,.heif,.mov,.mp4,.m4v,image/heic,image/heif,video/quicktime,video/mp4" />
+  </div>
+
+  <div class="card">
+    <div class="options">
+      <div class="field">
+        <label for="format">사진 출력 포맷</label>
+        <select id="format">
+          <option value="image/jpeg">JPG (가장 호환성 좋음)</option>
+          <option value="image/png">PNG (무손실 · 투명도)</option>
+          <option value="image/webp">WEBP (고압축 · 웹 최적화)</option>
+        </select>
+      </div>
+      <div class="field quality" id="qualityField">
+        <label for="quality">품질</label>
+        <div class="row">
+          <input type="range" id="quality" min="0.3" max="1" step="0.05" value="0.9" />
+          <span class="val" id="qualityVal">90%</span>
+        </div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="convertBtn" disabled>사진 전체 변환</button>
+      <button class="ghost" id="zipBtn" disabled>변환 이미지 ZIP</button>
+      <button class="ghost" id="clearBtn" disabled>목록 비우기</button>
+    </div>
+    <div id="progressWrap">
+      <div class="bar"><div id="progressBar"></div></div>
+      <div id="progressText"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="counts" id="counts"></div>
+    <ul id="list"><li class="empty">아직 추가된 파일이 없습니다.</li></ul>
+  </div>
+
+  <footer>
+    <div>모든 처리는 당신의 브라우저 안에서만 실행됩니다 — 서버로 전송되지 않습니다.</div>
+    <div class="note">엔진: heic2any(libheif) · ffmpeg.wasm · JSZip</div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ===== 상태 =====
+  const groups = new Map();   // baseKey -> group
+  const order = [];           // 삽입 순서 유지용 baseKey 배열
+  let seq = 0;
+  let busy = false;
+
+  // ===== DOM =====
+  const $ = (id) => document.getElementById(id);
+  const drop = $("drop"), fileInput = $("fileInput");
+  const formatSel = $("format"), qualityField = $("qualityField");
+  const quality = $("quality"), qualityVal = $("qualityVal");
+  const convertBtn = $("convertBtn"), zipBtn = $("zipBtn"), clearBtn = $("clearBtn");
+  const listEl = $("list"), countsEl = $("counts");
+  const progressWrap = $("progressWrap"), progressBar = $("progressBar"), progressText = $("progressText");
+
+  const IMG_EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+
+  // ===== 유틸 =====
+  const fmtSize = (b) => b < 1024 ? b + " B" : b < 1048576 ? (b / 1024).toFixed(0) + " KB" : (b / 1048576).toFixed(1) + " MB";
+  const baseName = (n) => { const i = n.lastIndexOf("."); return i > 0 ? n.slice(0, i) : n; };
+  const keyOf = (f) => baseName(f.name).toLowerCase();
+  function isHeic(f) { const n = f.name.toLowerCase(); return f.type === "image/heic" || f.type === "image/heif" || n.endsWith(".heic") || n.endsWith(".heif"); }
+  function isVideo(f) { const n = f.name.toLowerCase(); return (f.type && f.type.startsWith("video/")) || n.endsWith(".mov") || n.endsWith(".mp4") || n.endsWith(".m4v"); }
+
+  function syncQualityVisibility() { qualityField.style.display = formatSel.value === "image/png" ? "none" : "flex"; }
+  formatSel.addEventListener("change", syncQualityVisibility);
+  quality.addEventListener("input", () => { qualityVal.textContent = Math.round(parseFloat(quality.value) * 100) + "%"; });
+
+  // ===== 파일 추가 + 그룹핑 =====
+  function addFiles(fileList) {
+    for (const file of fileList) {
+      if (!isHeic(file) && !isVideo(file) && !(file.type || "").startsWith("image/")) continue;
+      const key = keyOf(file);
+      let g = groups.get(key);
+      if (!g) {
+        g = { id: ++seq, base: baseName(file.name), still: null, motion: null,
+              motionUrl: null, still_status: "none", still_error: null,
+              resultBlob: null, resultUrl: null, outName: null,
+              mp4_status: "none", mp4_error: null, mp4Blob: null, mp4Url: null };
+        groups.set(key, g);
+        order.push(key);
+      }
+      if (isVideo(file)) {
+        if (g.motionUrl) URL.revokeObjectURL(g.motionUrl);
+        g.motion = file;
+        g.motionUrl = URL.createObjectURL(file);
+        g.mp4_status = "none"; g.mp4Blob = null;
+        if (g.mp4Url) { URL.revokeObjectURL(g.mp4Url); g.mp4Url = null; }
+      } else { // HEIC 또는 일반 이미지 = 정지 이미지
+        g.still = file;
+        g.still_status = "pending";
+        if (g.resultUrl) { URL.revokeObjectURL(g.resultUrl); g.resultUrl = null; }
+        g.resultBlob = null; g.outName = null;
+      }
+    }
+    render();
+  }
+
+  const typeOf = (g) => g.still && g.motion ? "live" : g.motion ? "video" : "image";
+
+  // ===== 렌더 =====
+  function render() {
+    // 카운트
+    let live = 0, img = 0, vid = 0, pending = 0, doneImg = 0;
+    for (const key of order) {
+      const g = groups.get(key), t = typeOf(g);
+      if (t === "live") live++; else if (t === "video") vid++; else img++;
+      if (g.still && g.still_status !== "done") pending++;
+      if (g.still_status === "done") doneImg++;
+    }
+    countsEl.innerHTML = order.length
+      ? `Live Photo <b>${live}</b> · 이미지 <b>${img}</b> · 영상 <b>${vid}</b>`
+      : "";
+
+    if (order.length === 0) { listEl.innerHTML = '<li class="empty">아직 추가된 파일이 없습니다.</li>'; updateButtons(); return; }
+
+    listEl.innerHTML = "";
+    for (const key of order) {
+      const g = groups.get(key), t = typeOf(g);
+      const li = document.createElement("li");
+      li.className = "group";
+
+      const top = document.createElement("div");
+      top.className = "top";
+      const badge = document.createElement("span");
+      badge.className = "badge " + t;
+      badge.textContent = t === "live" ? "LIVE PHOTO" : t === "video" ? "영상" : "이미지";
+      const baseSpan = document.createElement("span");
+      baseSpan.className = "base";
+      baseSpan.textContent = g.base;
+      top.appendChild(badge); top.appendChild(baseSpan);
+      li.appendChild(top);
+
+      const body = document.createElement("div");
+      body.className = "body";
+
+      // --- 정지 이미지 칼럼 ---
+      if (g.still) body.appendChild(renderStill(g));
+      if (g.still && g.motion) { const d = document.createElement("div"); d.className = "divider"; body.appendChild(d); }
+      // --- 영상 칼럼 ---
+      if (g.motion) body.appendChild(renderMotion(g, key));
+
+      li.appendChild(body);
+      listEl.appendChild(li);
+    }
+    updateButtons();
+  }
+
+  function renderStill(g) {
+    const col = document.createElement("div");
+    col.className = "col";
+    // 썸네일
+    let thumb;
+    if (g.resultUrl) { thumb = document.createElement("img"); thumb.className = "thumb"; thumb.src = g.resultUrl; }
+    else { thumb = document.createElement("div"); thumb.className = "thumb"; thumb.textContent = "🖼️"; }
+    col.appendChild(thumb);
+
+    const sub = document.createElement("div");
+    sub.className = "subcol";
+    sub.innerHTML = `<div class="t">${g.still.name}</div>` +
+      `<div class="s">${g.resultBlob ? fmtSize(g.still.size) + " → " + fmtSize(g.resultBlob.size) : fmtSize(g.still.size)}</div>`;
+    const st = document.createElement("div");
+    if (g.still_status === "converting") { st.className = "st"; st.innerHTML = '<span class="spinner"></span>'; }
+    else if (g.still_status === "done") {
+      const a = document.createElement("a"); a.className = "dl"; a.href = g.resultUrl; a.download = g.outName; a.textContent = "⬇ " + g.outName.split(".").pop().toUpperCase() + " 다운로드";
+      st.className = "st"; st.appendChild(a);
+    } else if (g.still_status === "error") { st.className = "st error"; st.textContent = "오류: " + (g.still_error || "실패"); }
+    else { st.className = "st pending"; st.textContent = "변환 대기 중"; }
+    sub.appendChild(st);
+    col.appendChild(sub);
+    return col;
+  }
+
+  function renderMotion(g, key) {
+    const col = document.createElement("div");
+    col.className = "col";
+    const video = document.createElement("video");
+    video.className = "preview"; video.src = g.motionUrl;
+    video.controls = true; video.preload = "metadata"; video.muted = true; video.playsInline = true;
+    col.appendChild(video);
+
+    const sub = document.createElement("div");
+    sub.className = "subcol";
+    sub.innerHTML = `<div class="t">${g.motion.name}</div><div class="s">${fmtSize(g.motion.size)}</div>`;
+
+    const btns = document.createElement("div");
+    btns.className = "rowbtns";
+    // MOV 원본 다운로드
+    const movA = document.createElement("a");
+    movA.className = "dl"; movA.href = g.motionUrl; movA.download = g.motion.name; movA.textContent = "⬇ MOV 원본";
+    btns.appendChild(movA);
+    // MP4 변환/다운로드
+    if (g.mp4_status === "done") {
+      const mp4A = document.createElement("a");
+      mp4A.className = "dl"; mp4A.href = g.mp4Url; mp4A.download = baseName(g.motion.name) + ".mp4"; mp4A.textContent = "⬇ MP4 (" + fmtSize(g.mp4Blob.size) + ")";
+      btns.appendChild(mp4A);
+    } else if (g.mp4_status === "converting") {
+      const s = document.createElement("span"); s.innerHTML = '<span class="spinner"></span> MP4 변환 중…'; s.style.fontSize = "13px"; s.style.color = "var(--muted)";
+      btns.appendChild(s);
+    } else {
+      const b = document.createElement("button");
+      b.className = "ghost btn-sm"; b.textContent = "MP4로 변환";
+      b.addEventListener("click", () => convertToMp4(key));
+      btns.appendChild(b);
+      if (g.mp4_status === "error") { const e = document.createElement("span"); e.className = "st error"; e.textContent = g.mp4_error || "변환 실패"; e.style.alignSelf = "center"; btns.appendChild(e); }
+    }
+    sub.appendChild(btns);
+    col.appendChild(sub);
+    return col;
+  }
+
+  function updateButtons() {
+    let pending = false, doneImg = false;
+    for (const key of order) {
+      const g = groups.get(key);
+      if (g.still && (g.still_status === "pending" || g.still_status === "error")) pending = true;
+      if (g.still_status === "done") doneImg = true;
+    }
+    convertBtn.disabled = busy || !pending;
+    zipBtn.disabled = busy || !doneImg;
+    clearBtn.disabled = busy || order.length === 0;
+  }
+
+  // ===== 이미지 변환 (Stage 1 로직) =====
+  async function decodeToBitmap(file) {
+    let src = file;
+    if (isHeic(file)) { const out = await heic2any({ blob: file, toType: "image/png" }); src = Array.isArray(out) ? out[0] : out; }
+    return await createImageBitmap(src);
+  }
+  function encodeCanvas(bitmap, mime, q, fillWhite) {
+    const c = document.createElement("canvas");
+    c.width = bitmap.width; c.height = bitmap.height;
+    const ctx = c.getContext("2d");
+    if (fillWhite) { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); }
+    ctx.drawImage(bitmap, 0, 0);
+    return new Promise((res, rej) => c.toBlob((b) => b ? res(b) : rej(new Error("인코딩 실패")), mime, mime === "image/png" ? undefined : q));
+  }
+  async function convertStill(g, mime, q) {
+    g.still_status = "converting"; render();
+    const bmp = await decodeToBitmap(g.still);
+    const blob = await encodeCanvas(bmp, mime, q, mime === "image/jpeg");
+    if (bmp.close) bmp.close();
+    if (g.resultUrl) URL.revokeObjectURL(g.resultUrl);
+    g.resultBlob = blob; g.outName = baseName(g.still.name) + "." + IMG_EXT[mime];
+    g.resultUrl = URL.createObjectURL(blob); g.still_status = "done"; render();
+  }
+  async function convertAll() {
+    if (busy) return; busy = true; updateButtons();
+    const mime = formatSel.value, q = parseFloat(quality.value);
+    const todo = order.map((k) => groups.get(k)).filter((g) => g.still && (g.still_status === "pending" || g.still_status === "error"));
+    progressWrap.classList.add("show");
+    let done = 0;
+    for (const g of todo) {
+      progressText.textContent = `사진 변환 중… ${done + 1} / ${todo.length} — ${g.still.name}`;
+      progressBar.style.width = ((done / todo.length) * 100) + "%";
+      try { await convertStill(g, mime, q); }
+      catch (e) { g.still_status = "error"; g.still_error = (e && e.message) || "오류"; console.error(e); render(); }
+      done++; await new Promise((r) => setTimeout(r, 0));
+    }
+    progressBar.style.width = "100%";
+    const ok = todo.filter((g) => g.still_status === "done").length;
+    progressText.textContent = `사진 변환 완료 — 성공 ${ok} / ${todo.length}`;
+    busy = false; updateButtons();
+  }
+
+  // ===== ZIP (변환된 이미지) =====
+  async function downloadZip() {
+    const done = order.map((k) => groups.get(k)).filter((g) => g.still_status === "done" && g.resultBlob);
+    if (!done.length) return;
+    zipBtn.disabled = true; zipBtn.textContent = "ZIP 만드는 중…";
+    const zip = new JSZip(), used = {};
+    for (const g of done) {
+      let name = g.outName;
+      if (used[name]) name = baseName(g.outName) + "-" + used[g.outName] + "." + g.outName.split(".").pop();
+      used[g.outName] = (used[g.outName] || 0) + 1;
+      zip.file(name, g.resultBlob);
+    }
+    const blob = await zip.generateAsync({ type: "blob" });
+    triggerDownload(blob, "converted-images.zip");
+    zipBtn.textContent = "변환 이미지 ZIP"; zipBtn.disabled = false;
+  }
+  function triggerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  // ===== MP4 변환 (ffmpeg.wasm, 지연 로딩) =====
+  let ffmpegPromise = null;
+  function loadFfmpeg() {
+    if (ffmpegPromise) return ffmpegPromise;
+    ffmpegPromise = (async () => {
+      if (typeof FFmpegWASM === "undefined" || typeof FFmpegUtil === "undefined")
+        throw new Error("ffmpeg 스크립트 미로드");
+      const { FFmpeg } = FFmpegWASM;
+      const { toBlobURL } = FFmpegUtil;
+      const ff = new FFmpeg();
+      const base = "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd";
+      await ff.load({
+        coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, "text/javascript"),
+        wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, "application/wasm"),
+      });
+      return ff;
+    })().catch((e) => { ffmpegPromise = null; throw e; });
+    return ffmpegPromise;
+  }
+
+  async function convertToMp4(key) {
+    const g = groups.get(key);
+    if (!g || !g.motion) return;
+    g.mp4_status = "converting"; g.mp4_error = null; render();
+    try {
+      const ff = await loadFfmpeg();
+      const { fetchFile } = FFmpegUtil;
+      const inName = "in_" + g.id + ".mov", outName = "out_" + g.id + ".mp4";
+      await ff.writeFile(inName, await fetchFile(g.motion));
+      // 우선 재압축 없이 리먹싱(빠름/무손실). 오디오만 필요 시 AAC로.
+      let code = await ff.exec(["-i", inName, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", outName]);
+      if (code !== 0) {
+        // 코덱 문제 시 전체 재인코딩으로 폴백
+        code = await ff.exec(["-i", inName, "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-movflags", "+faststart", "-y", outName]);
+      }
+      const data = await ff.readFile(outName);
+      const blob = new Blob([data.buffer], { type: "video/mp4" });
+      try { await ff.deleteFile(inName); await ff.deleteFile(outName); } catch (_) {}
+      if (g.mp4Url) URL.revokeObjectURL(g.mp4Url);
+      g.mp4Blob = blob; g.mp4Url = URL.createObjectURL(blob); g.mp4_status = "done"; render();
+    } catch (e) {
+      console.error("MP4 변환 실패:", e);
+      g.mp4_status = "error";
+      g.mp4_error = "엔진 로드 실패 — MOV 원본을 받으세요";
+      render();
+    }
+  }
+
+  // ===== 비우기 =====
+  function clearAll() {
+    for (const key of order) {
+      const g = groups.get(key);
+      if (g.resultUrl) URL.revokeObjectURL(g.resultUrl);
+      if (g.motionUrl) URL.revokeObjectURL(g.motionUrl);
+      if (g.mp4Url) URL.revokeObjectURL(g.mp4Url);
+    }
+    groups.clear(); order.length = 0;
+    progressWrap.classList.remove("show"); progressBar.style.width = "0";
+    render();
+  }
+
+  // ===== 이벤트 =====
+  drop.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", (e) => { addFiles(e.target.files); fileInput.value = ""; });
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("drag"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("drag"); }));
+  drop.addEventListener("drop", (e) => { if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files); });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
+
+  convertBtn.addEventListener("click", convertAll);
+  zipBtn.addEventListener("click", downloadZip);
+  clearBtn.addEventListener("click", clearAll);
+
+  window.addEventListener("load", () => {
+    if (typeof heic2any === "undefined") {
+      progressWrap.classList.add("show");
+      progressText.textContent = "⚠️ 변환 엔진(heic2any)을 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 새로고침하세요.";
+    }
+  });
+
+  syncQualityVisibility();
+  render();
+})();
+</script>
